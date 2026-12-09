@@ -5,14 +5,26 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import os
+import time
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
-import os
+from pydantic import BaseModel
 from pathlib import Path
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
+
+SESSION_COOKIE_NAME = "teacher_session"
+SESSION_DURATION_SECONDS = 8 * 60 * 60
 
 # Mount the static files directory
 current_dir = Path(__file__).parent
@@ -78,9 +90,136 @@ activities = {
 }
 
 
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+def get_auth_settings() -> tuple[str, str, str] | None:
+    username = os.getenv("TEACHER_USERNAME")
+    password = os.getenv("TEACHER_PASSWORD")
+    secret = os.getenv("SESSION_SECRET")
+    if not username or not password or not secret or len(secret) < 32:
+        return None
+    return username, password, secret
+
+
+def base64url_encode(payload: bytes) -> str:
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def create_session_token(username: str, secret: str) -> str:
+    payload = json.dumps(
+        {"username": username, "expires_at": int(time.time()) + SESSION_DURATION_SECONDS},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    signature = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).digest()
+    return f"{base64url_encode(payload)}.{base64url_encode(signature)}"
+
+
+def is_valid_session(token: str, username: str, secret: str) -> bool:
+    try:
+        encoded_payload, encoded_signature = token.split(".", 1)
+        payload = base64.urlsafe_b64decode(
+            encoded_payload + "=" * (-len(encoded_payload) % 4)
+        )
+        signature = base64.urlsafe_b64decode(
+            encoded_signature + "=" * (-len(encoded_signature) % 4)
+        )
+        expected_signature = hmac.new(
+            secret.encode("utf-8"), payload, hashlib.sha256
+        ).digest()
+        if not hmac.compare_digest(signature, expected_signature):
+            return False
+
+        session = json.loads(payload)
+        return (
+            isinstance(session, dict)
+            and session.get("username") == username
+            and type(session.get("expires_at")) is int
+            and session["expires_at"] > int(time.time())
+        )
+    except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+        return False
+
+
+def require_teacher(request: Request) -> None:
+    settings = get_auth_settings()
+    if settings is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher authentication is not configured",
+        )
+
+    username, _, secret = settings
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    if token is None or not is_valid_session(token, username, secret):
+        raise HTTPException(status_code=401, detail="Teacher login required")
+
+
+def cookie_is_secure() -> bool:
+    return os.getenv("COOKIE_SECURE", "true").lower() not in {"false", "0", "no"}
+
+
 @app.get("/")
 def root():
     return RedirectResponse(url="/static/index.html")
+
+
+@app.get("/auth/status")
+def auth_status(request: Request, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    settings = get_auth_settings()
+    if settings is None:
+        return {"is_teacher": False}
+
+    username, _, secret = settings
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    return {
+        "is_teacher": token is not None
+        and is_valid_session(token, username, secret)
+    }
+
+
+@app.post("/auth/login")
+def login(credentials: LoginRequest, response: Response):
+    settings = get_auth_settings()
+    if settings is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher authentication is not configured",
+        )
+
+    username, password, secret = settings
+    username_matches = hmac.compare_digest(credentials.username, username)
+    password_matches = hmac.compare_digest(credentials.password, password)
+    if not (username_matches and password_matches):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    response.headers["Cache-Control"] = "no-store"
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=create_session_token(username, secret),
+        max_age=SESSION_DURATION_SECONDS,
+        httponly=True,
+        secure=cookie_is_secure(),
+        samesite="strict",
+        path="/",
+    )
+    return {"message": "Logged in"}
+
+
+@app.post("/auth/logout")
+def logout(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        httponly=True,
+        secure=cookie_is_secure(),
+        samesite="strict",
+        path="/",
+    )
+    return {"message": "Logged out"}
 
 
 @app.get("/activities")
@@ -89,7 +228,11 @@ def get_activities():
 
 
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(
+    activity_name: str,
+    email: str,
+    _teacher: Annotated[None, Depends(require_teacher)],
+):
     """Sign up a student for an activity"""
     # Validate activity exists
     if activity_name not in activities:
@@ -111,7 +254,11 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(
+    activity_name: str,
+    email: str,
+    _teacher: Annotated[None, Depends(require_teacher)],
+):
     """Unregister a student from an activity"""
     # Validate activity exists
     if activity_name not in activities:
